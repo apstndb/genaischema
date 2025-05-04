@@ -3,9 +3,9 @@ module github.com/apstndb/genaischema
 go 1.24
 
 require (
-	github.com/google/go-cmp v0.6.0
+	github.com/google/go-cmp v0.7.0
 	github.com/swaggest/jsonschema-go v0.3.73
-	google.golang.org/genai v1.1.0
+	google.golang.org/genai v1.3.0
 )
 
 require (
