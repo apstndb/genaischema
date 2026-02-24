@@ -57,6 +57,7 @@ func generateObjectContents[T any](ctx context.Context, client *genai.Client, mo
 }
 
 // GenerateEnumContent returns the first enum candidate from the model using T as response schema of controlled generation.
+// It uses ResponseSchema with text/x.enum MIME type (not ResponseJsonSchema) since the enum API requires this combination.
 func GenerateEnumContent[T interface {
 	~string
 	Enum() []any
@@ -65,10 +66,29 @@ func GenerateEnumContent[T interface {
 		config = &genai.GenerateContentConfig{}
 	}
 
-	config.ResponseMIMEType = "text/x.enum"
+	var t T
+	enumValues := t.Enum()
+	enumStrings := make([]string, len(enumValues))
+	for i, v := range enumValues {
+		enumStrings[i] = v.(string)
+	}
 
-	res, err := GenerateTextContent[T](ctx, client, model, contents, config)
-	return T(res), err
+	config.ResponseMIMEType = "text/x.enum"
+	config.ResponseSchema = &genai.Schema{
+		Type: genai.TypeString,
+		Enum: enumStrings,
+	}
+
+	resp, err := client.Models.GenerateContent(ctx, model, contents, config)
+	if err != nil {
+		return empty[T](), err
+	}
+
+	if len(resp.Candidates) == 0 || len(resp.Candidates[0].Content.Parts) == 0 {
+		return empty[T](), errors.New("empty response from model")
+	}
+
+	return T(resp.Candidates[0].Content.Parts[0].Text), nil
 }
 
 // GenerateTextContent returns the first text candidate from the model using T as response schema of controlled generation.
@@ -105,7 +125,7 @@ func GenerateTextContents[T any](ctx context.Context, client *genai.Client, mode
 
 // GenerateRawContents returns the raw response from the model using T as response schema of controlled generation.
 func GenerateRawContents[T any](ctx context.Context, client *genai.Client, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
-	schema, err := ForType[T]()
+	schema, err := SchemaFor[T]()
 	if err != nil {
 		return nil, err
 	}
@@ -113,7 +133,7 @@ func GenerateRawContents[T any](ctx context.Context, client *genai.Client, model
 	if config == nil {
 		config = &genai.GenerateContentConfig{}
 	}
-	config.ResponseSchema = schema
+	config.ResponseJsonSchema = schema
 
 	return client.Models.GenerateContent(ctx, model, contents, config)
 }

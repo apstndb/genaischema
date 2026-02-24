@@ -1,167 +1,198 @@
 package genaischema
 
 import (
-	"encoding/json"
-	"fmt"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
 
-	"github.com/swaggest/jsonschema-go"
-	"google.golang.org/genai"
+	"github.com/google/jsonschema-go/jsonschema"
 )
 
-// ForValue returns genai.Schema for value.
-func ForValue(value any) (*genai.Schema, error) {
-	reflector := jsonschema.Reflector{}
-	schema, err := reflector.Reflect(value, jsonschema.InlineRefs)
+// SchemaFor returns a JSON Schema for T, with custom struct tag post-processing applied.
+func SchemaFor[T any]() (*jsonschema.Schema, error) {
+	schema, err := jsonschema.For[T](nil)
 	if err != nil {
 		return nil, err
 	}
-
-	return Convert(schema)
+	return schema, applyStructTagsForType(reflect.TypeFor[T](), schema)
 }
 
-// ForType returns genai.Schema for T.
-func ForType[T any]() (*genai.Schema, error) {
-	var v T
-	return ForValue(v)
-}
-
-// Convert converts jsonschema.Schema to genai.Schema.
-func Convert(schema jsonschema.Schema) (*genai.Schema, error) {
-	var err error
-
-	var anyOf []*genai.Schema
-	for _, elem := range schema.AnyOf {
-		s, err := convertSchemaOrBool(elem)
-		if err != nil {
-			return nil, err
-		}
-		anyOf = append(anyOf, s)
-	}
-
-	properties := make(map[string]*genai.Schema)
-	for k, v := range schema.Properties {
-		s, err := convertSchemaOrBool(v)
-		if err != nil {
-			return nil, err
-		}
-		properties[k] = s
-	}
-
-	var typ genai.Type
-	var nullable bool
-	var items *genai.Schema
-	if schema.Items != nil {
-		typ = genai.TypeArray
-		if schema.Items.SchemaOrBool == nil {
-			return nil, fmt.Errorf("type is array, but schema.Items.SchemaOrBool is nil")
-		}
-
-		items, err = convertSchemaOrBool(*schema.Items.SchemaOrBool)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		typ, nullable, err = convertType(schema.Type)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	enum, err := convertEnum(schema.Enum)
+// ForValue returns a JSON Schema for the given value, with custom struct tag post-processing applied.
+func ForValue(value any) (*jsonschema.Schema, error) {
+	schema, err := jsonschema.ForType(reflect.TypeOf(value), nil)
 	if err != nil {
 		return nil, err
 	}
-
-	var example any
-	if len(schema.Examples) > 0 {
-		example = schema.Examples
-	}
-
-	return &genai.Schema{
-		MinItems:         emptyableToPtr(schema.MinItems),
-		Example:          example,
-		PropertyOrdering: nil, // TODO
-		Pattern:          fromPtr(schema.Pattern),
-		Minimum:          schema.Minimum,
-		Default:          fromPtr(schema.Default),
-		AnyOf:            anyOf,
-		MaxLength:        schema.MaxLength,
-		Title:            fromPtr(schema.Title),
-		MinLength:        emptyableToPtr(schema.MinLength),
-		MinProperties:    emptyableToPtr(schema.MinProperties),
-		MaxItems:         schema.MaxItems,
-		Maximum:          schema.Maximum,
-		Nullable:         emptyableToPtr(nullable),
-		MaxProperties:    schema.MaxProperties,
-		Type:             typ,
-		Description:      fromPtr(schema.Description),
-		Enum:             enum,
-		Format:           fromPtr(schema.Format),
-		Items:            items,
-		Properties:       properties,
-		Required:         schema.Required,
-	}, nil
+	return schema, applyStructTagsForType(reflect.TypeOf(value), schema)
 }
 
-func convertEnum(enum []interface{}) ([]string, error) {
-	b, err := json.Marshal(enum)
-	if err != nil {
-		return nil, err
+// applyStructTagsForType walks the Go type in parallel with the schema tree,
+// reading custom struct tags and patching the schema.
+func applyStructTagsForType(t reflect.Type, schema *jsonschema.Schema) error {
+	// Unwrap pointer/slice to get to the struct.
+	for t.Kind() == reflect.Ptr || t.Kind() == reflect.Slice || t.Kind() == reflect.Array {
+		t = t.Elem()
 	}
 
-	return unmarshal[[]string](b)
+	if t.Kind() != reflect.Struct {
+		return nil
+	}
+
+	return applyStructTagsToObject(t, schema)
 }
 
-func convertType(t *jsonschema.Type) (typ genai.Type, nullable bool, err error) {
-	if t == nil {
-		return "", false, fmt.Errorf("invalid argument: type is nil")
-	}
+func applyStructTagsToObject(t reflect.Type, schema *jsonschema.Schema) error {
+	for i := range t.NumField() {
+		field := t.Field(i)
 
-	switch {
-	case len(t.SliceOfSimpleTypeValues) > 2:
-		return "", false, fmt.Errorf("invalid argument: too many SliceOfSimpleTypeValues: %v", len(t.SliceOfSimpleTypeValues))
-	case len(t.SliceOfSimpleTypeValues) == 2:
-		for _, v := range t.SliceOfSimpleTypeValues {
-			if fromPtr(v.Type().SimpleTypes) == jsonschema.Null {
-				nullable = true
-			} else if typ != empty[genai.Type]() {
-				return "", false, fmt.Errorf("invalid argument: SliceOfSimpleTypeValues: %+v", t.SliceOfSimpleTypeValues)
-			} else {
-				typ = convertSimpleType(v)
+		// Handle blank-name fields (struct-level tags like `_ any \`title:"..."\``).
+		if field.Name == "_" {
+			applyFieldTags(field, schema)
+			continue
+		}
+
+		// Skip unexported fields.
+		if !field.IsExported() {
+			continue
+		}
+
+		// Determine the JSON property name.
+		jsonName := jsonFieldName(field)
+		if jsonName == "-" {
+			continue
+		}
+
+		propSchema, ok := schema.Properties[jsonName]
+		if !ok {
+			continue
+		}
+
+		applyFieldTags(field, propSchema)
+
+		// Handle required tag.
+		if field.Tag.Get("required") == "true" {
+			if !slices.Contains(schema.Required, jsonName) {
+				schema.Required = append(schema.Required, jsonName)
 			}
 		}
-		return typ, nullable, nil
-	default:
-		simpleType := fromPtr(t.SimpleTypes)
-		return convertSimpleType(simpleType), false, nil
+
+		// Recurse into nested structs and slices/arrays of structs.
+		ft := field.Type
+		for ft.Kind() == reflect.Ptr {
+			ft = ft.Elem()
+		}
+		if ft.Kind() == reflect.Struct {
+			if err := applyStructTagsToObject(ft, propSchema); err != nil {
+				return err
+			}
+		} else if ft.Kind() == reflect.Slice || ft.Kind() == reflect.Array {
+			elemType := ft.Elem()
+			for elemType.Kind() == reflect.Ptr {
+				elemType = elemType.Elem()
+			}
+			if elemType.Kind() == reflect.Struct && propSchema.Items != nil {
+				if err := applyStructTagsToObject(elemType, propSchema.Items); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func applyFieldTags(field reflect.StructField, schema *jsonschema.Schema) {
+	if v := field.Tag.Get("description"); v != "" {
+		schema.Description = v
+	}
+	if v := field.Tag.Get("title"); v != "" {
+		schema.Title = v
+	}
+	if v, err := strconv.Atoi(field.Tag.Get("minItems")); err == nil {
+		schema.MinItems = &v
+	}
+	if v, err := strconv.Atoi(field.Tag.Get("maxItems")); err == nil {
+		schema.MaxItems = &v
+	}
+	if v, err := strconv.Atoi(field.Tag.Get("minLength")); err == nil {
+		schema.MinLength = &v
+	}
+	if v, err := strconv.Atoi(field.Tag.Get("maxLength")); err == nil {
+		schema.MaxLength = &v
+	}
+	if v, err := strconv.ParseFloat(field.Tag.Get("minimum"), 64); err == nil {
+		schema.Minimum = &v
+	}
+	if v, err := strconv.ParseFloat(field.Tag.Get("maximum"), 64); err == nil {
+		schema.Maximum = &v
+	}
+	if v, err := strconv.Atoi(field.Tag.Get("minProperties")); err == nil {
+		schema.MinProperties = &v
+	}
+	if v, err := strconv.Atoi(field.Tag.Get("maxProperties")); err == nil {
+		schema.MaxProperties = &v
+	}
+	if v := field.Tag.Get("format"); v != "" {
+		schema.Format = v
+	}
+	if v := field.Tag.Get("pattern"); v != "" {
+		schema.Pattern = v
+	}
+	if v := field.Tag.Get("enum"); v != "" {
+		schema.Enum = splitEnum(v)
+	}
+	if v := field.Tag.Get("default"); v != "" {
+		schema.Default = []byte(strconv.Quote(v))
+	}
+
+	switch field.Tag.Get("nullable") {
+	case "true":
+		// Non-pointer type but schema should allow null.
+		// Type:"string" → Types:["null","string"]
+		if schema.Type != "" {
+			schema.Types = []string{"null", schema.Type}
+			schema.Type = ""
+		} else if !slices.Contains(schema.Types, "null") {
+			schema.Types = append([]string{"null"}, schema.Types...)
+		}
+	case "false":
+		// Pointer type but schema should disallow null.
+		// Types:["null","string"] → Type:"string"
+		filtered := make([]string, 0, len(schema.Types))
+		for _, t := range schema.Types {
+			if t != "null" {
+				filtered = append(filtered, t)
+			}
+		}
+		switch len(filtered) {
+		case 1:
+			schema.Type = filtered[0]
+			schema.Types = nil
+		default:
+			schema.Types = filtered
+		}
 	}
 }
 
-func convertSimpleType(simpleType jsonschema.SimpleType) genai.Type {
-	switch simpleType {
-	case jsonschema.Array:
-		return genai.TypeArray
-	case jsonschema.String:
-		return genai.TypeString
-	case jsonschema.Number:
-		return genai.TypeNumber
-	case jsonschema.Integer:
-		return genai.TypeInteger
-	case jsonschema.Boolean:
-		return genai.TypeBoolean
-	case jsonschema.Object:
-		return genai.TypeObject
-	default:
-		// TODO
-		return genai.TypeObject
+// jsonFieldName returns the JSON field name for a struct field,
+// respecting the `json` tag.
+func jsonFieldName(field reflect.StructField) string {
+	tag := field.Tag.Get("json")
+	if tag == "" {
+		return field.Name
 	}
+	name, _, _ := strings.Cut(tag, ",")
+	if name == "" {
+		return field.Name
+	}
+	return name
 }
 
-func convertSchemaOrBool(schema jsonschema.SchemaOrBool) (*genai.Schema, error) {
-	switch {
-	case schema.TypeObject != nil:
-		return Convert(*schema.TypeObject)
-	default:
-		return nil, fmt.Errorf("jsonschema.SchemaOrBool.TypeObject is only supported")
+func splitEnum(s string) []any {
+	parts := strings.Split(s, ",")
+	result := make([]any, len(parts))
+	for i, p := range parts {
+		result[i] = strings.TrimSpace(p)
 	}
+	return result
 }

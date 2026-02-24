@@ -2,9 +2,11 @@ package main
 
 // Port of controlled generation examples
 // https://cloud.google.com/vertex-ai/generative-ai/docs/multimodal/control-generated-output
+// https://ai.google.dev/gemini-api/docs/structured-output
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 
@@ -20,7 +22,8 @@ func main() {
 }
 
 func printValue(v any) {
-	fmt.Printf("%+v\n", v)
+	j, _ := json.MarshalIndent(v, "", "  ")
+	fmt.Println(string(j))
 }
 
 type T6 string
@@ -29,8 +32,14 @@ func (T6) Enum() []any {
 	return []any{"drama", "comedy", "documentary"}
 }
 
+type T7 string
+
+func (T7) Enum() []any {
+	return []any{"Percussion", "String", "Woodwind", "Brass", "Keyboard"}
+}
+
 func run(ctx context.Context) error {
-	const model = "gemini-2.0-flash"
+	const model = "gemini-2.5-flash"
 
 	client, err := genai.NewClient(ctx, &genai.ClientConfig{HTTPOptions: genai.HTTPOptions{APIVersion: "v1"}})
 	if err != nil {
@@ -41,25 +50,27 @@ func run(ctx context.Context) error {
 		fmt.Println("Example: Send a prompt with a response schema")
 
 		type T1 struct {
-			RecipeName string `json:"recipe_name" required:"true"`
+			RecipeName  string   `json:"recipe_name" required:"true"`
+			Ingredients []string `json:"ingredients,omitempty"`
 		}
 
 		prompt := "List a few popular cookie recipes"
 
 		ret, err := genaischema.GenerateTextContents[[]T1](ctx, client, model, genai.Text(prompt),
-			&genai.GenerateContentConfig{ResponseMIMEType: "application/json", CandidateCount: genai.Ptr[int64](3), Temperature: genai.Ptr(0.6)})
+			&genai.GenerateContentConfig{ResponseMIMEType: "application/json", CandidateCount: 3, Temperature: genai.Ptr[float32](0.6)})
 		if err != nil {
 			return err
 		}
 
-		printValue(ret)
+		fmt.Println(ret)
 	}
 
 	{
 		fmt.Println("Example: Send a prompt with a response schema")
 
 		type T1 struct {
-			RecipeName string `json:"recipe_name" required:"true"`
+			RecipeName  string   `json:"recipe_name" required:"true"`
+			Ingredients []string `json:"ingredients,omitempty"`
 		}
 
 		prompt := "List a few popular cookie recipes"
@@ -99,11 +110,11 @@ func run(ctx context.Context) error {
 		fmt.Println("Example: Forecast the weather for each day of the week")
 
 		type T3Forecast struct {
-			Day         string `json:"Day" required:"true"`
-			Forecast    string `json:"Forecast" required:"true"`
-			Humidity    string `json:"Humidity"`
-			Temperature string `json:"Temperature" required:"true"`
-			WindSpeed   string `json:"Wind Speed"`
+			Day         string  `json:"Day" required:"true"`
+			Forecast    string  `json:"Forecast" required:"true"`
+			Humidity    *string `json:"Humidity,omitempty" description:"Humidity level, if available"`
+			Temperature *string `json:"Temperature,omitempty" description:"Temperature, if available"`
+			WindSpeed   string  `json:"Wind Speed,omitempty"`
 		}
 
 		type T3 struct {
@@ -174,7 +185,7 @@ func run(ctx context.Context) error {
 
 		prompt := "Generate a list of objects in the images."
 
-		contents := []*genai.Content{{Parts: []*genai.Part{img1, img2, genai.NewPartFromText(prompt)}}}
+		contents := []*genai.Content{{Parts: []*genai.Part{img1, img2, genai.NewPartFromText(prompt)}, Role: genai.RoleUser}}
 
 		res, err := genaischema.GenerateObjectContent[T5](ctx, client, model, contents, nil)
 		if err != nil {
@@ -185,7 +196,7 @@ func run(ctx context.Context) error {
 	}
 
 	{
-		fmt.Println("Example: Example schema for enum output")
+		fmt.Println("Example: Enum output (film genre)")
 
 		prompt := `
 The film aims to educate and inform viewers about real-life subjects, events, or people.
@@ -195,6 +206,19 @@ into various aspects of reality.
 `
 
 		res, err := genaischema.GenerateEnumContent[T6](ctx, client, model, genai.Text(prompt), nil)
+		if err != nil {
+			return err
+		}
+
+		printValue(res)
+	}
+
+	{
+		fmt.Println("Example: Enum output (instrument classification)")
+
+		prompt := "What type of instrument is an oboe?"
+
+		res, err := genaischema.GenerateEnumContent[T7](ctx, client, model, genai.Text(prompt), nil)
 		if err != nil {
 			return err
 		}

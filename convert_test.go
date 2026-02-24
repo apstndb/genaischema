@@ -1,18 +1,25 @@
 package genaischema
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
-	"google.golang.org/genai"
+	"github.com/google/jsonschema-go/jsonschema"
 )
 
-func TestGenerateForValue(t *testing.T) {
+func ptr[T any](v T) *T { return &v }
+
+func noAdditionalProperties() *jsonschema.Schema {
+	return &jsonschema.Schema{Not: &jsonschema.Schema{}}
+}
+
+func TestForValue(t *testing.T) {
 	tests := []struct {
 		desc  string
 		value any
-		want  *genai.Schema
+		want  *jsonschema.Schema
 	}{
 		{
 			"simple",
@@ -21,13 +28,17 @@ func TestGenerateForValue(t *testing.T) {
 				Number  float64 `json:"number"`
 				Integer int     `json:"integer"`
 			}{},
-			&genai.Schema{
-				Type: genai.TypeObject,
-				Properties: map[string]*genai.Schema{
-					"text":    {Type: genai.TypeString},
-					"number":  {Type: genai.TypeNumber},
-					"integer": {Type: genai.TypeInteger},
-				}},
+			&jsonschema.Schema{
+				Type: "object",
+				Properties: map[string]*jsonschema.Schema{
+					"text":    {Type: "string"},
+					"number":  {Type: "number"},
+					"integer": {Type: "integer"},
+				},
+				Required:             []string{"text", "number", "integer"},
+				AdditionalProperties: noAdditionalProperties(),
+				PropertyOrder:        []string{"text", "number", "integer"},
+			},
 		},
 		{
 			"nested",
@@ -39,17 +50,34 @@ func TestGenerateForValue(t *testing.T) {
 					Text string `json:"text"`
 				} `json:"array"`
 			}{},
-			&genai.Schema{
-				Type: genai.TypeObject,
-				Properties: map[string]*genai.Schema{
-					"inner": {Type: genai.TypeObject, Properties: map[string]*genai.Schema{
-						"text": {Type: genai.TypeString},
-					}},
-					"array": {Type: genai.TypeArray, Items: &genai.Schema{Type: genai.TypeObject,
-						Properties: map[string]*genai.Schema{
-							"text": {Type: genai.TypeString},
-						}}},
+			&jsonschema.Schema{
+				Type: "object",
+				Properties: map[string]*jsonschema.Schema{
+					"inner": {
+						Type: "object",
+						Properties: map[string]*jsonschema.Schema{
+							"text": {Type: "string"},
+						},
+						Required:             []string{"text"},
+						AdditionalProperties: noAdditionalProperties(),
+						PropertyOrder:        []string{"text"},
+					},
+					"array": {
+						Types: []string{"null", "array"},
+						Items: &jsonschema.Schema{
+							Type: "object",
+							Properties: map[string]*jsonschema.Schema{
+								"text": {Type: "string"},
+							},
+							Required:             []string{"text"},
+							AdditionalProperties: noAdditionalProperties(),
+							PropertyOrder:        []string{"text"},
+						},
+					},
 				},
+				Required:             []string{"inner", "array"},
+				AdditionalProperties: noAdditionalProperties(),
+				PropertyOrder:        []string{"inner", "array"},
 			},
 		},
 		{
@@ -57,7 +85,6 @@ func TestGenerateForValue(t *testing.T) {
 			struct {
 				Text          string   `json:"text" description:"text field" minLength:"1" maxLength:"100"`
 				TextPointer   *string  `json:"textPointer"`
-				TextNullable  string   `json:"textNullable" nullable:"true"`
 				Direction     string   `json:"direction" title:"Direction" description:"Direction of target" enum:"NORTH,SOUTH,EAST,WEST" required:"true"`
 				Email         string   `json:"email" format:"email" required:"true"`
 				Number        float64  `json:"number" maximum:"100.0"`
@@ -67,28 +94,75 @@ func TestGenerateForValue(t *testing.T) {
 				_             any      `minProperties:"3" maxProperties:"4"`
 				_             any      `title:"Complex" description:"Example of complex schema generation"`
 			}{},
-			&genai.Schema{
-				Type: genai.TypeObject,
-				Properties: map[string]*genai.Schema{
-					"text":         {Type: genai.TypeString, Description: "text field", MinLength: genai.Ptr[int64](1), MaxLength: genai.Ptr[int64](100)},
-					"textPointer":  {Type: genai.TypeString, Nullable: genai.Ptr(true)},
-					"textNullable": {Type: genai.TypeString, Nullable: genai.Ptr(true)},
-					"direction":    {Type: genai.TypeString, Enum: []string{"NORTH", "SOUTH", "EAST", "WEST"}, Title: "Direction", Description: "Direction of target"},
-					"abc":          {Type: genai.TypeString, Pattern: "^[abc]$"},
-					"email":        {Type: genai.TypeString, Format: "email"},
-					"number":       {Type: genai.TypeNumber, Maximum: genai.Ptr(100.0)},
-					"integer":      {Type: genai.TypeInteger, Minimum: genai.Ptr(1.0), Default: int64(-1)},
-					"arrayOfString": {Type: genai.TypeArray,
-						Items:    &genai.Schema{Type: genai.TypeString},
-						MinItems: genai.Ptr[int64](1),
-						MaxItems: genai.Ptr[int64](10),
+			&jsonschema.Schema{
+				Type: "object",
+				Properties: map[string]*jsonschema.Schema{
+					"text":        {Type: "string", Description: "text field", MinLength: ptr(1), MaxLength: ptr(100)},
+					"textPointer": {Types: []string{"null", "string"}},
+					"direction":   {Type: "string", Enum: []any{"NORTH", "SOUTH", "EAST", "WEST"}, Title: "Direction", Description: "Direction of target"},
+					"abc":         {Type: "string", Pattern: "^[abc]$"},
+					"email":       {Type: "string", Format: "email"},
+					"number":      {Type: "number", Maximum: ptr(100.0)},
+					"integer":     {Type: "integer", Minimum: ptr(1.0), Default: json.RawMessage(`"-1"`)},
+					"arrayOfString": {
+						Types:    []string{"null", "array"},
+						Items:    &jsonschema.Schema{Type: "string"},
+						MinItems: ptr(1),
+						MaxItems: ptr(10),
 					},
 				},
-				MinProperties: genai.Ptr[int64](3),
-				MaxProperties: genai.Ptr[int64](4),
-				Required:      []string{"direction", "email"},
-				Title:         "Complex",
-				Description:   "Example of complex schema generation",
+				MinProperties:        ptr(3),
+				MaxProperties:        ptr(4),
+				Required:             []string{"text", "textPointer", "direction", "email", "number", "integer", "abc", "arrayOfString"},
+				Title:                "Complex",
+				Description:          "Example of complex schema generation",
+				AdditionalProperties: noAdditionalProperties(),
+				PropertyOrder:        []string{"text", "textPointer", "direction", "email", "number", "integer", "abc", "arrayOfString"},
+			},
+		},
+		{
+			"nullable_true_on_non_pointer",
+			struct {
+				Text string `json:"text" nullable:"true"`
+			}{},
+			&jsonschema.Schema{
+				Type: "object",
+				Properties: map[string]*jsonschema.Schema{
+					"text": {Types: []string{"null", "string"}},
+				},
+				Required:             []string{"text"},
+				AdditionalProperties: noAdditionalProperties(),
+				PropertyOrder:        []string{"text"},
+			},
+		},
+		{
+			"nullable_false_on_pointer",
+			struct {
+				Text *string `json:"text" nullable:"false"`
+			}{},
+			&jsonschema.Schema{
+				Type: "object",
+				Properties: map[string]*jsonschema.Schema{
+					"text": {Type: "string"},
+				},
+				Required:             []string{"text"},
+				AdditionalProperties: noAdditionalProperties(),
+				PropertyOrder:        []string{"text"},
+			},
+		},
+		{
+			"nullable_false_on_slice",
+			struct {
+				Items []string `json:"items" nullable:"false"`
+			}{},
+			&jsonschema.Schema{
+				Type: "object",
+				Properties: map[string]*jsonschema.Schema{
+					"items": {Type: "array", Items: &jsonschema.Schema{Type: "string"}},
+				},
+				Required:             []string{"items"},
+				AdditionalProperties: noAdditionalProperties(),
+				PropertyOrder:        []string{"items"},
 			},
 		},
 	}
@@ -96,11 +170,11 @@ func TestGenerateForValue(t *testing.T) {
 		t.Run(test.desc, func(t *testing.T) {
 			got, err := ForValue(test.value)
 			if err != nil {
-				t.Errorf("ForValue() error = %v", err)
+				t.Fatalf("ForValue() error = %v", err)
 			}
 
-			if diff := cmp.Diff(got, test.want, cmpopts.EquateEmpty()); diff != "" {
-				t.Errorf("ForValue() mismatch (-got +want):\n%s", diff)
+			if diff := cmp.Diff(test.want, got, cmpopts.EquateEmpty(), cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
+				t.Errorf("ForValue() mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
