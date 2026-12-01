@@ -1,6 +1,8 @@
 package genaischema
 
 import (
+	"encoding/json"
+	"fmt"
 	"reflect"
 	"slices"
 	"strconv"
@@ -48,6 +50,9 @@ func applyStructTagsToObject(t reflect.Type, schema *jsonschema.Schema) error {
 
 		// Handle blank-name fields (struct-level tags like `_ any \`title:"..."\``).
 		if field.Name == "_" {
+			if err := applyDefaultTag(field, schema); err != nil {
+				return err
+			}
 			applyFieldTags(field, schema)
 			continue
 		}
@@ -69,6 +74,9 @@ func applyStructTagsToObject(t reflect.Type, schema *jsonschema.Schema) error {
 		}
 
 		applyFieldTags(field, propSchema)
+		if err := applyDefaultTag(field, propSchema); err != nil {
+			return err
+		}
 
 		// Handle required tag.
 		if field.Tag.Get("required") == "true" {
@@ -141,10 +149,6 @@ func applyFieldTags(field reflect.StructField, schema *jsonschema.Schema) {
 	if v := field.Tag.Get("enum"); v != "" {
 		schema.Enum = splitEnum(v)
 	}
-	if v := field.Tag.Get("default"); v != "" {
-		schema.Default = []byte(strconv.Quote(v))
-	}
-
 	switch field.Tag.Get("nullable") {
 	case "true":
 		// Non-pointer type but schema should allow null.
@@ -172,6 +176,66 @@ func applyFieldTags(field reflect.StructField, schema *jsonschema.Schema) {
 			schema.Types = filtered
 		}
 	}
+}
+
+func applyDefaultTag(field reflect.StructField, schema *jsonschema.Schema) error {
+	value, ok := field.Tag.Lookup("default")
+	if !ok {
+		return nil
+	}
+	kind := schema.Type
+	if kind == "" && len(schema.Types) == 2 && slices.Contains(schema.Types, "null") {
+		for _, name := range schema.Types {
+			if name != "null" {
+				kind = name
+			}
+		}
+	}
+	if kind != "integer" && kind != "number" && kind != "boolean" {
+		if value == "" && kind != "string" {
+			return nil
+		}
+		schema.Default, _ = json.Marshal(value)
+		return nil
+	}
+
+	literal := strings.TrimSpace(value)
+	if literal == "null" && slices.Contains(schema.Types, "null") {
+		schema.Default = json.RawMessage(literal)
+		return nil
+	}
+	t := field.Type
+	for t.Kind() == reflect.Ptr {
+		t = t.Elem()
+	}
+	var err error
+	switch kind {
+	case "boolean":
+		if literal == "true" || literal == "false" {
+			schema.Default = json.RawMessage(literal)
+			return nil
+		}
+	case "integer":
+		switch t.Kind() {
+		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+			_, err = strconv.ParseUint(literal, 10, t.Bits())
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			_, err = strconv.ParseInt(literal, 10, t.Bits())
+		default:
+			_, err = strconv.ParseInt(literal, 10, 64)
+		}
+	case "number":
+		bits := 64
+		if t.Kind() == reflect.Float32 {
+			bits = 32
+		}
+		_, err = strconv.ParseFloat(literal, bits)
+	}
+	if kind != "boolean" && err == nil && json.Valid([]byte(literal)) {
+		schema.Default = json.RawMessage(literal)
+		return nil
+	}
+	return fmt.Errorf("field %s: invalid %s default %q", field.Name, kind, value)
 }
 
 // jsonFieldName returns the JSON field name for a struct field,
